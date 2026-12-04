@@ -1,0 +1,57 @@
+{
+  "task": "fase",
+  "arch": "opencv_hsv_lab_svm_rbf",
+  "classes": [
+    "1_semai",
+    "2_vegetatif",
+    "3_pembungaan",
+    "4_pembentukan_buah",
+    "5_siap_panen"
+  ],
+  "tanggal_training": "2026-12-04 17:36:23",
+  "test_accuracy": 0.52,
+  "test_f1_macro": 0.4669,
+  "jumlah_per_kelas": {
+    "1_semai": 25,
+    "2_vegetatif": 25,
+    "3_pembungaan": 25,
+    "4_pembentukan_buah": 25,
+    "5_siap_panen": 25
+  },
+  "split": {
+    "latih": 100,
+    "uji": 25
+  },
+  "classification_report": {
+    "1_semai": {
+      "precision": 0.6,
+      "recall": 0.6,
+      "f1-score": 0.6,
+      "support": 5
+    },
+    "2_vegetatif": {
+      "precision": 0.0,
+      "recall": 0.0,
+      "f1-score": 0.0,
+      "support": 5
+    },
+    "3_pembungaan": {
+      "precision": 0.5,
+      "recall": 0.6,
+      "f1-score": 0.5455,
+      "support": 5
+    },
+    "4_pembentukan_buah": {
+      "precision": 0.375,
+      "recall": 0.6,
+      "f1-score": 0.4615,
+      "support": 5
+    },
+    "5_siap_panen": {
+      "precision": 0.6667,
+      "recall": 0.8,
+      "f1-score": 0.7273,
+      "support": 5
+    }
+  }
+}

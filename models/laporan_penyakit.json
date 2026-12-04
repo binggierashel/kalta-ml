@@ -1,0 +1,65 @@
+{
+  "task": "penyakit",
+  "arch": "opencv_hsv_lab_svm_rbf",
+  "classes": [
+    "sehat",
+    "embun_tepung",
+    "embun_bulu",
+    "antraknosa",
+    "virus_mosaik",
+    "gummy_stem_blight"
+  ],
+  "tanggal_training": "2026-12-04 17:36:27",
+  "test_accuracy": 0.5667,
+  "test_f1_macro": 0.4987,
+  "jumlah_per_kelas": {
+    "sehat": 25,
+    "embun_tepung": 25,
+    "embun_bulu": 25,
+    "antraknosa": 25,
+    "virus_mosaik": 25,
+    "gummy_stem_blight": 25
+  },
+  "split": {
+    "latih": 120,
+    "uji": 30
+  },
+  "classification_report": {
+    "sehat": {
+      "precision": 0.5556,
+      "recall": 1.0,
+      "f1-score": 0.7143,
+      "support": 5
+    },
+    "embun_tepung": {
+      "precision": 0.6667,
+      "recall": 0.4,
+      "f1-score": 0.5,
+      "support": 5
+    },
+    "embun_bulu": {
+      "precision": 0.5714,
+      "recall": 0.8,
+      "f1-score": 0.6667,
+      "support": 5
+    },
+    "antraknosa": {
+      "precision": 0.0,
+      "recall": 0.0,
+      "f1-score": 0.0,
+      "support": 5
+    },
+    "virus_mosaik": {
+      "precision": 0.5,
+      "recall": 0.4,
+      "f1-score": 0.4444,
+      "support": 5
+    },
+    "gummy_stem_blight": {
+      "precision": 0.5714,
+      "recall": 0.8,
+      "f1-score": 0.6667,
+      "support": 5
+    }
+  }
+}

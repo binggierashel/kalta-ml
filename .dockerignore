@@ -7,7 +7,5 @@ venv/
 .gitignore
 *.bat
 data/
-dataset/
-models/
 app_melon.py
 config.toml
