@@ -17,8 +17,8 @@ COPY requirements-api.txt /app/requirements-api.txt
 RUN pip install --no-cache-dir -r /app/requirements-api.txt
 
 COPY config.py info_melon.py validasi_kamera.py light_model.py hf_sync.py api_server.py /app/
-
-RUN mkdir -p /app/dataset /app/models
+COPY dataset /app/dataset
+COPY models /app/models
 
 EXPOSE 8000
 

@@ -60,10 +60,19 @@ _hf_restore_info: dict[str, Any] = {"enabled": False, "restored": False}
 
 
 def _auto_train_missing_models() -> None:
-    """Jika dataset sudah terisi (>=2 kelas, >=6 foto) tapi model belum ada, latih otomatis."""
+    """Jika dataset sudah terisi (>=2 kelas, >=6 foto) tapi model belum ada/rusak, latih otomatis."""
     for task in ALLOWED_TASKS:
         if _has_custom_model(task):
-            continue
+            try:
+                pred_obj, _ = _get_custom_predictor(task)
+                if pred_obj is not None:
+                    continue
+            except Exception as exc:
+                print(
+                    f"[startup] Model '{task}' tidak kompatibel dengan versi server ({exc}), melatih ulang...",
+                    flush=True,
+                )
+                light_model_path(task).unlink(missing_ok=True)
         classes = _count_dataset_task(task)
         total = sum(c["count"] for c in classes)
         filled = sum(1 for c in classes if c["count"] > 0)
