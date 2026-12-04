@@ -1,0 +1,18 @@
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.env
+.DS_Store
+Thumbs.db
+
+# Data foto/riwayat lokal & foto dataset mentah (file BACA_SAYA.txt tetap ikut)
+data/riwayat.csv
+data/perkembangan.csv
+data/foto_riwayat/
+dataset/**/*.jpg
+dataset/**/*.jpeg
+dataset/**/*.png
+dataset/**/*.webp
+dataset/**/*.bmp
