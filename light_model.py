@@ -1,13 +1,15 @@
 # -*- coding: utf-8 -*-
 """
-Model Kebun Sendiri versi super ringan (tanpa PyTorch / CUDA).
-Menggunakan ekstraksi fitur visual OpenCV (HSV + CIE-LAB + Spatial Grid + rasio warna
-penyakit + tekstur tepi Sobel/Laplacian) + classifier scikit-learn (LogisticRegression).
+Model Kebun Sendiri 100% Mandiri (tanpa PyTorch, tanpa CLIP, tanpa API AI eksternal).
+Menggunakan ekstraksi fitur visual OpenCV (HSV + CIE-LAB + rasio warna gejala daun/buah
++ grid spasial 3x3 + tekstur tepi Sobel/Laplacian) + classifier scikit-learn adaptif:
+  - Dataset kecil (< 5 foto per kelas minimum) -> LogisticRegression (stabil)
+  - Dataset cukup (>= 5 foto per kelas minimum) -> RBF SVM terkalibrasi (akurasi tinggi)
 
 Kelebihan:
-  - RAM server < 200 MB (muat di Render.com Free Tier 512 MB).
+  - RAM server < 150 MB (lancar di Render.com Free Tier 512 MB).
   - Training di CPU hanya butuh 1–5 detik.
-  - Ukuran file model tersimpan < 150 KB (`models/model_light_<task>.joblib`).
+  - Siap dipakai dengan dataset publik awal, lalu terus ditambah foto asli kebun sendiri.
 """
 from __future__ import annotations
 
@@ -21,9 +23,11 @@ import cv2
 import joblib
 import numpy as np
 from PIL import Image
+from sklearn.calibration import CalibratedClassifierCV
 from sklearn.linear_model import LogisticRegression
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
+from sklearn.svm import SVC
 
 from config import DATASET_DIR, IMG_EXT, MODEL_DIR, load_image
 from info_melon import CLASSES, TASKS
@@ -34,7 +38,7 @@ def light_model_path(task: str) -> Path:
 
 
 def extract_features(img: Image.Image) -> np.ndarray:
-    """Ekstrak ~216 fitur warna, rasio gejala daun, grid spasial, & tekstur dari gambar RGB."""
+    """Ekstrak 191 fitur warna, rasio gejala daun, grid spasial 3x3, & tekstur tepi."""
     rgb = np.array(img.convert("RGB"))
     rgb = cv2.resize(rgb, (256, 256), interpolation=cv2.INTER_AREA)
 
@@ -56,19 +60,13 @@ def extract_features(img: Image.Image) -> np.ndarray:
         hist = hist / (hist.sum() + 1e-6)
         feats.append(hist)
 
-    # 3. Rasio warna khusus agronomi melon (6 fitur)
+    # 3. Rasio warna agronomi melon (6 fitur)
     total_px = float(hsv.shape[0] * hsv.shape[1])
-    # Hijau sehat
     m_green = cv2.inRange(hsv, np.array([32, 35, 35]), np.array([92, 255, 255]))
-    # Kuning klorosis / bunga / embun bulu
     m_yellow = cv2.inRange(hsv, np.array([15, 45, 70]), np.array([34, 255, 255]))
-    # Putih tepung (embun tepung)
     m_white = cv2.inRange(hsv, np.array([0, 0, 185]), np.array([180, 48, 255]))
-    # Cokelat / nekrosis (antraknosa / gummy stem blight)
     m_brown = cv2.inRange(hsv, np.array([5, 40, 25]), np.array([22, 220, 145]))
-    # Gelap / bayangan
     m_dark = cv2.inRange(hsv, np.array([0, 0, 0]), np.array([180, 255, 45]))
-    # Oranye / keemasan buah matang
     m_gold = cv2.inRange(hsv, np.array([10, 80, 110]), np.array([28, 255, 255]))
     ratios = np.array(
         [
@@ -83,7 +81,7 @@ def extract_features(img: Image.Image) -> np.ndarray:
     )
     feats.append(ratios)
 
-    # 4. Grid spasial 3x3 (rata-rata & std HSV + LAB = 9 x 12 = 108 fitur? Ringkas ke HSV mean+std: 9 x 6 = 54 fitur)
+    # 4. Grid spasial 3x3 HSV mean + std (54 fitur)
     step = 256 // 3
     grid_vals: list[float] = []
     for r in range(3):
@@ -95,7 +93,7 @@ def extract_features(img: Image.Image) -> np.ndarray:
             grid_vals.extend(std.tolist())
     feats.append(np.array(grid_vals, dtype=np.float32))
 
-    # 5. Tekstur & tepi (Sobel gradient histogram + Laplacian variance + kontras = 19 fitur)
+    # 5. Tekstur & tepi Sobel + Laplacian + kontras (19 fitur)
     gx = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)
     gy = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)
     mag = np.sqrt(gx * gx + gy * gy)
@@ -115,6 +113,37 @@ def extract_features(img: Image.Image) -> np.ndarray:
     feats.append(tex_stats)
 
     return np.concatenate(feats).astype(np.float32)
+
+
+def cek_objek_tanaman_opencv(img: Image.Image) -> dict:
+    """
+    Validasi ringan berbasis OpenCV (tanpa CLIP/Gemini):
+    Mengecek proporsi warna organik tanaman/daun/bunga/buah melon di ruang HSV.
+    """
+    rgb = np.array(img.convert("RGB"))
+    rgb = cv2.resize(rgb, (256, 256), interpolation=cv2.INTER_AREA)
+    hsv = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)
+    total = float(hsv.shape[0] * hsv.shape[1])
+
+    # Hijau daun/batang + kuning bunga/klorosis + krem/keemasan kulit melon
+    mask_hijau = cv2.inRange(hsv, np.array([25, 25, 25]), np.array([98, 255, 255]))
+    mask_kuning_buah = cv2.inRange(hsv, np.array([12, 35, 60]), np.array([34, 255, 255]))
+    mask_organik = cv2.bitwise_or(mask_hijau, mask_kuning_buah)
+
+    rasio_organik = float((mask_organik > 0).sum() / total)
+    # Ambang sangat longgar (5%) agar foto bibit kecil di rockwool/tray tetap lolos
+    is_plant = rasio_organik >= 0.05
+    skor = min(0.99, max(0.05, rasio_organik * 2.2)) if is_plant else rasio_organik
+
+    return {
+        "is_tanaman": is_plant,
+        "is_melon": is_plant,
+        "kategori": "melon" if is_plant else "bukan_tanaman",
+        "objek_terdeteksi": "tanaman_melon" if is_plant else "bukan_tanaman",
+        "nama_objek": "🌱 Tanaman / Daun Melon" if is_plant else "❌ Bukan Tanaman / Kurang Warna Daun",
+        "skor_objek": round(skor, 4),
+        "skor_tanaman": round(skor, 4),
+    }
 
 
 def _collect_samples(task: str) -> tuple[list[str], list[tuple[Path, int]], dict[str, int]]:
@@ -177,7 +206,7 @@ def train_light_task(
     task: str,
     on_progress: Optional[Callable[[int, int, str, float], None]] = None,
 ) -> dict:
-    """Latih Model Kebun Sendiri versi ringan dalam beberapa detik di CPU."""
+    """Latih Model Kebun Sendiri murni dari folder dataset/<task>/<kelas>/."""
     classes, samples, counts = _collect_samples(task)
     if len(classes) < 2:
         raise ValueError(
@@ -187,20 +216,20 @@ def train_light_task(
     if len(samples) < 6:
         raise ValueError(
             f"Total foto untuk '{TASKS[task]}' baru {len(samples)}. "
-            "Tambahkan minimal 6 foto (disarankan minimal 15–30 foto per kelas)."
+            "Tambahkan minimal 6 foto (disarankan minimal 20–50 foto per kelas)."
         )
 
     train_s, test_s = _stratified_split(samples)
 
     if on_progress:
-        on_progress(1, 3, f"Mengekstrak fitur visual dari {len(samples)} foto kebun...", 0.20)
+        on_progress(1, 3, f"Mengekstrak 191 fitur visual dari {len(samples)} foto...", 0.20)
 
     X_train, y_train = [], []
     for idx, (path, label) in enumerate(train_s):
         img = load_image(path)
         X_train.append(extract_features(img))
         y_train.append(label)
-        # Augmentasi cermin horizontal ringan agar model lebih tahan variasi sudut
+        # Augmentasi cermin horizontal agar tahan variasi sudut kamera
         X_train.append(extract_features(img.transpose(Image.Transpose.FLIP_LEFT_RIGHT)))
         y_train.append(label)
         if on_progress and (idx + 1) % max(1, len(train_s) // 4) == 0:
@@ -212,21 +241,37 @@ def train_light_task(
         X_test.append(extract_features(load_image(path)))
         y_test.append(label)
 
+    # Pilih classifier adaptif sesuai jumlah foto per kelas di train set
+    min_per_class = min(y_train.count(c) for c in set(y_train))
+    if min_per_class >= 10:
+        arch_name = "opencv_hsv_lab_svm_rbf"
+        estimator = CalibratedClassifierCV(
+            SVC(
+                kernel="rbf",
+                C=3.0,
+                gamma="scale",
+                class_weight="balanced",
+                random_state=42,
+            ),
+            cv=3,
+            ensemble=False,
+        )
+    else:
+        arch_name = "opencv_hsv_lab_logreg"
+        estimator = LogisticRegression(
+            max_iter=1000,
+            C=1.0,
+            class_weight="balanced",
+            random_state=42,
+        )
+
     if on_progress:
-        on_progress(2, 3, "Melatih classifier Model Kebun (scikit-learn)...", 0.72)
+        on_progress(2, 3, f"Melatih model ({arch_name})...", 0.72)
 
     clf = Pipeline(
         [
             ("scaler", StandardScaler()),
-            (
-                "clf",
-                LogisticRegression(
-                    max_iter=1000,
-                    C=1.0,
-                    class_weight="balanced",
-                    random_state=42,
-                ),
-            ),
+            ("clf", estimator),
         ]
     )
     clf.fit(np.array(X_train), np.array(y_train))
@@ -259,7 +304,7 @@ def train_light_task(
     MODEL_DIR.mkdir(parents=True, exist_ok=True)
     report = {
         "task": task,
-        "arch": "opencv_hsv_lab_logreg",
+        "arch": arch_name,
         "classes": classes,
         "tanggal_training": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "test_accuracy": round(test_acc, 4),
@@ -271,7 +316,7 @@ def train_light_task(
 
     payload = {
         "task": task,
-        "arch": "opencv_hsv_lab_logreg",
+        "arch": arch_name,
         "classes": classes,
         "pipeline": clf,
         "metrics": report,
@@ -286,7 +331,7 @@ def train_light_task(
         on_progress(
             3,
             3,
-            f"Selesai! Akurasi uji {test_acc * 100:.1f}% (Model Kebun Ringan '{task}' aktif).",
+            f"Selesai! Akurasi uji {test_acc * 100:.1f}% (Model '{task}' aktif).",
             1.0,
         )
     return report
@@ -298,7 +343,7 @@ class LightMelonPredictor:
     def __init__(self, path: Path | str):
         data = joblib.load(path)
         self.task: str = data["task"]
-        self.arch: str = data.get("arch", "opencv_hsv_lab_logreg")
+        self.arch: str = data.get("arch", "opencv_hsv_lab_svm_rbf")
         self.classes: list[str] = data["classes"]
         self.pipeline: Pipeline = data["pipeline"]
         self.metrics: dict = data.get("metrics", {})

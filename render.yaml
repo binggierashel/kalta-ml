@@ -9,10 +9,6 @@ services:
     envVars:
       - key: PYTHON_VERSION
         value: "3.11.9"
-      - key: GEMINI_API_KEY
-        sync: false
-      - key: GEMINI_MODEL
-        value: gemini-4-hydrogen
       - key: HF_DATASET_REPO
         sync: false
       - key: HF_TOKEN

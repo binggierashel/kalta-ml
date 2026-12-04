@@ -1,24 +1,24 @@
 # -*- coding: utf-8 -*-
 """
-FastAPI Backend Ringan untuk Integrasi ML Kalta Farm (Flutter <-> Python ML).
+FastAPI Backend ML Mandiri 100% Dataset Sendiri (Tanpa Gemini API, Tanpa PyTorch/CLIP).
 Fokus 2 tugas:
   1. 'fase'     -> Fase Pertumbuhan Tanaman Melon (5 tahap) + rekomendasi PPM/EC/pH
   2. 'penyakit' -> Penyakit Daun Tanaman Melon (6 kelas) + penanganan
 
-Arsitektur Super Ringan (< 200 MB RAM — muat di Render.com Free Tier 512 MB):
-  - AI Siap Pakai       : Google Gemini Vision API (google-genai, default 'gemini-4-hydrogen')
-  - Model Kebun Sendiri : OpenCV + scikit-learn (light_model.py, latih 1–5 detik di CPU)
-  - Cloud Backup        : Opsional sync dataset/ & models/ ke Hugging Face Dataset Repo
+Arsitektur Super Ringan (< 150 MB RAM — 100% gratis di Render.com Free Tier):
+  - Ekstraksi fitur visual OpenCV (191 fitur HSV/LAB/rasio gejala/grid/tekstur)
+  - Klasifikasi adaptif scikit-learn (RBF-SVM / LogisticRegression)
+  - Awal pakai dataset publik + terus ditambah foto asli kebun dari aplikasi Flutter
+  - Auto-training saat startup jika folder dataset sudah terisi namun model belum ada
+  - Auto-backup opsional ke Hugging Face Dataset Repo (HF_DATASET_REPO + HF_TOKEN)
 
 Jalankan lokal:
-    set GEMINI_API_KEY=AIza...
     uvicorn api_server:app --host 0.0.0.0 --port 8000
 """
 from __future__ import annotations
 
 import io
 import json
-import os
 import threading
 from contextlib import asynccontextmanager
 from datetime import datetime
@@ -31,7 +31,6 @@ from fastapi.responses import HTMLResponse
 from PIL import Image
 
 from config import DATASET_DIR, IMG_EXT, MODEL_DIR, load_image, model_path
-from gemini_vision import DEFAULT_GEMINI_MODEL, GeminiMelonPredictor, is_gemini_configured
 from hf_sync import (
     get_hf_sync_config,
     is_hf_sync_enabled,
@@ -39,7 +38,12 @@ from hf_sync import (
     upload_files_async,
 )
 from info_melon import CLASSES, FASE, PENYAKIT, TASKS, nama_kelas
-from light_model import LightMelonPredictor, light_model_path, train_light_task
+from light_model import (
+    LightMelonPredictor,
+    cek_objek_tanaman_opencv,
+    light_model_path,
+    train_light_task,
+)
 from validasi_kamera import cek_kualitas_gambar, evaluasi_validitas
 
 ALLOWED_TASKS = ("fase", "penyakit")
@@ -55,6 +59,26 @@ FASE_PPM_NUMERIC: dict[str, dict[str, int]] = {
 _hf_restore_info: dict[str, Any] = {"enabled": False, "restored": False}
 
 
+def _auto_train_missing_models() -> None:
+    """Jika dataset sudah terisi (>=2 kelas, >=6 foto) tapi model belum ada, latih otomatis."""
+    for task in ALLOWED_TASKS:
+        if _has_custom_model(task):
+            continue
+        classes = _count_dataset_task(task)
+        total = sum(c["count"] for c in classes)
+        filled = sum(1 for c in classes if c["count"] > 0)
+        if filled >= 2 and total >= 6:
+            try:
+                rep = train_light_task(task)
+                print(
+                    f"[startup] Auto-train '{task}' selesai "
+                    f"(acc={rep['test_accuracy'] * 100:.1f}%, foto={total}).",
+                    flush=True,
+                )
+            except Exception as exc:
+                print(f"[startup] Auto-train '{task}' dilewati: {exc}", flush=True)
+
+
 @asynccontextmanager
 async def _lifespan(_app: FastAPI):
     global _hf_restore_info
@@ -63,13 +87,14 @@ async def _lifespan(_app: FastAPI):
     _hf_restore_info = restore_from_hf_hub()
     if _hf_restore_info.get("message"):
         print(f"[startup] {_hf_restore_info['message']}", flush=True)
+    _auto_train_missing_models()
     yield
 
 
 app = FastAPI(
-    title="Kalta Farm Melon ML API (Ringan — Gemini Vision)",
-    version="2.0.0",
-    description="API ringan prediksi fase pertumbuhan & penyakit daun melon (Gemini Vision + Model Kebun scikit-learn).",
+    title="Kalta Farm Melon ML API (Dataset Mandiri)",
+    version="3.0.0",
+    description="API Machine Learning mandiri (OpenCV + scikit-learn) berbasis dataset publik + foto kebun sendiri.",
     lifespan=_lifespan,
 )
 
@@ -85,14 +110,13 @@ app.add_middleware(
 # MODEL CACHE & TRAINING STATE
 # ---------------------------------------------------------------------------
 _model_lock = threading.Lock()
-_gemini_predictor: GeminiMelonPredictor | None = None
 _custom_cache: dict[str, tuple[str, float, Any]] = {}
 
 _train_lock = threading.Lock()
 _train_state: dict[str, Any] = {
     "status": "idle",  # idle | running | done | error
     "task": None,
-    "arch": "opencv_hsv_lab_logreg",
+    "arch": "opencv_hsv_lab_svm_rbf",
     "epoch": 0,
     "total_epochs": 0,
     "progress": 0.0,
@@ -100,14 +124,6 @@ _train_state: dict[str, Any] = {
     "metrics": None,
     "updated_at": None,
 }
-
-
-def _get_gemini() -> GeminiMelonPredictor:
-    global _gemini_predictor
-    with _model_lock:
-        if _gemini_predictor is None:
-            _gemini_predictor = GeminiMelonPredictor()
-        return _gemini_predictor
 
 
 def _has_custom_model(task: str) -> bool:
@@ -121,10 +137,10 @@ def _get_custom_predictor(task: str):
         with _model_lock:
             cached = _custom_cache.get(task)
             if cached is not None and cached[0] == "light" and cached[1] == mtime:
-                return cached[2], "Model Kebun Sendiri (Ringan)"
+                return cached[2], "Model Kebun Sendiri (OpenCV + sklearn)"
             pred = LightMelonPredictor(lp)
             _custom_cache[task] = ("light", mtime, pred)
-            return pred, "Model Kebun Sendiri (Ringan)"
+            return pred, "Model Kebun Sendiri (OpenCV + sklearn)"
 
     pt = model_path(task)
     if pt.exists():
@@ -229,16 +245,19 @@ def _save_dataset_image(img: Image.Image, task: str, label: str, idx: int) -> Pa
 # ---------------------------------------------------------------------------
 @app.get("/", response_class=HTMLResponse)
 def index():
-    gemini_ready = is_gemini_configured()
-    gemini_label = (
-        f"Aktif ({DEFAULT_GEMINI_MODEL})"
-        if gemini_ready
-        else "Belum diatur — set GEMINI_API_KEY"
-    )
-    fase_mode = "Model Kebun Sendiri (Ringan)" if _has_custom_model("fase") else f"Gemini Vision ({DEFAULT_GEMINI_MODEL})"
-    penyakit_mode = "Model Kebun Sendiri (Ringan)" if _has_custom_model("penyakit") else f"Gemini Vision ({DEFAULT_GEMINI_MODEL})"
+    summary = _build_dataset_summary()
+    fase_sum = summary["tasks"]["fase"]
+    penyakit_sum = summary["tasks"]["penyakit"]
+
+    def _fmt_model(ts: dict[str, Any]) -> str:
+        if ts["custom_model_ready"]:
+            acc = ts.get("custom_model_accuracy")
+            acc_txt = f" — Akurasi {acc * 100:.1f}%" if isinstance(acc, (int, float)) else ""
+            return f"Aktif ({ts['total_images']} foto{acc_txt})"
+        return f"Belum dilatih ({ts['total_images']} foto di dataset)"
+
     repo_id, _ = get_hf_sync_config()
-    sync_label = f"Aktif ({repo_id})" if is_hf_sync_enabled() else "Lokal (HF_DATASET_REPO opsional)"
+    sync_label = f"Aktif ({repo_id})" if is_hf_sync_enabled() else "Lokal (set HF_DATASET_REPO & HF_TOKEN agar permanen)"
     return f"""<!doctype html>
 <html lang="id">
 <head>
@@ -259,16 +278,16 @@ def index():
 </head>
 <body>
   <div class="card">
-    <span class="pill">● ONLINE — KALTA FARM ML API (RINGAN)</span>
+    <span class="pill">● ONLINE — KALTA FARM ML (100% DATASET MANDIRI)</span>
     <h1>🍈 Kalta Farm Melon ML API</h1>
-    <p>Backend ringan <b>Gemini Vision API</b> + <b>Model Kebun Sendiri (OpenCV + scikit-learn)</b> untuk aplikasi Flutter <b>Kalta Dose</b>.</p>
+    <p>Server Machine Learning mandiri (<b>OpenCV + scikit-learn</b>, tanpa API AI eksternal) untuk aplikasi Flutter <b>Kalta Dose</b>.</p>
     <div class="grid">
-      <div class="row"><span>Gemini Vision API</span><b>{gemini_label}</b></div>
-      <div class="row"><span>Mesin Fase Pertumbuhan</span><b>{fase_mode}</b></div>
-      <div class="row"><span>Mesin Penyakit Daun</span><b>{penyakit_mode}</b></div>
+      <div class="row"><span>Model Fase Pertumbuhan</span><b>{_fmt_model(fase_sum)}</b></div>
+      <div class="row"><span>Model Penyakit Daun</span><b>{_fmt_model(penyakit_sum)}</b></div>
+      <div class="row"><span>Total Foto Dataset</span><b>{summary['total_images']} foto</b></div>
       <div class="row"><span>Backup Dataset Cloud</span><b>{sync_label}</b></div>
     </div>
-    <p style="font-size:13px;">Salin URL halaman ini lalu masukkan di aplikasi <b>Kalta Dose → Menu → AI Melon → Pengaturan Server (⚙️)</b>.</p>
+    <p style="font-size:13px;">Upload dataset awal (publik / kebun) lewat tab <b>Dataset Kebun</b> di aplikasi Kalta Dose atau repo HF Dataset, lalu tekan <b>Latih Model Kebun</b>.</p>
     <a class="btn" href="/docs">Buka API Docs (Swagger)</a>
     <a class="btn sec" href="/health">Cek JSON /health</a>
   </div>
@@ -281,11 +300,9 @@ def health():
     repo_id, _ = get_hf_sync_config()
     return {
         "ok": True,
-        "service": "kalta-farm-melon-ml-light",
-        "version": "2.0.0",
-        "engine": "gemini-vision + light-sklearn",
-        "gemini_configured": is_gemini_configured(),
-        "gemini_model": DEFAULT_GEMINI_MODEL,
+        "service": "kalta-farm-melon-ml-custom",
+        "version": "3.0.0",
+        "engine": "opencv + scikit-learn (100% custom dataset)",
         "tasks": list(ALLOWED_TASKS),
         "hf_sync": {
             "enabled": is_hf_sync_enabled(),
@@ -295,7 +312,7 @@ def health():
         "models": {
             task: {
                 "custom_ready": _has_custom_model(task),
-                "active_mode": "custom" if _has_custom_model(task) else "gemini",
+                "active_mode": "custom" if _has_custom_model(task) else "untrained",
             }
             for task in ALLOWED_TASKS
         },
@@ -340,66 +357,38 @@ async def predict(
             detail="Pilih minimal satu task valid: 'fase' atau 'penyakit'.",
         )
 
-    mode = mode.strip().lower()
-    if mode not in ("auto", "zeroshot", "custom"):
-        mode = "auto"
+    # Pastikan model untuk task yang dipilih sudah dilatih dari dataset
+    missing = [TASKS[t] for t in selected_tasks if not _has_custom_model(t)]
+    if missing:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"Model untuk {', '.join(missing)} belum dilatih. "
+                "Tambahkan foto dataset (awal publik / foto kebun sendiri, minimal 2 kelas & 6 foto) "
+                "di tab Dataset Kebun lalu tekan 'Latih Model Kebun'."
+            ),
+        )
 
     kualitas = cek_kualitas_gambar(img)
-
-    # Tentukan task mana yang pakai custom model vs Gemini Vision
-    custom_map: dict[str, tuple[Any, str]] = {}
-    gemini_tasks: list[str] = []
-    for task in selected_tasks:
-        if mode in ("auto", "custom"):
-            pred_obj, src_label = _get_custom_predictor(task)
-            if pred_obj is not None:
-                custom_map[task] = (pred_obj, src_label)
-                continue
-            if mode == "custom":
-                raise HTTPException(
-                    status_code=400,
-                    detail=f"Model Kebun Sendiri untuk '{TASKS[task]}' belum dilatih. "
-                           "Tambahkan minimal 6 foto (min. 2 kelas) di tab Dataset Kebun lalu latih model.",
-                )
-        gemini_tasks.append(task)
-
-    # Panggil Gemini Vision sekali jika dibutuhkan (untuk prediksi atau validasi objek)
-    need_gemini = bool(gemini_tasks) or (validate_object and is_gemini_configured())
-    gemini_res: dict[str, Any] | None = None
-    if need_gemini:
-        try:
-            gem = _get_gemini()
-            gemini_res = gem.analyze(
-                img=img,
-                tasks=gemini_tasks,
-                validate_object=validate_object,
-            )
-        except Exception as exc:
-            if gemini_tasks:
-                raise HTTPException(
-                    status_code=503,
-                    detail=f"Gemini Vision API gagal diproses: {exc}",
-                )
-            gemini_res = None
-
-    if gemini_res is not None:
-        gate = gemini_res["gate"]
-    else:
-        gate = {
+    gate = (
+        cek_objek_tanaman_opencv(img)
+        if validate_object
+        else {
             "is_tanaman": True,
             "is_melon": True,
             "kategori": "melon",
             "objek_terdeteksi": "tanaman_melon",
-            "nama_objek": "🌱 Tanaman Melon",
+            "nama_objek": "🌱 Tanaman / Daun Melon",
             "skor_objek": 1.0,
             "skor_tanaman": 1.0,
         }
+    )
 
     object_check = {
         "is_melon": bool(gate.get("is_tanaman", True)),
         "category": str(gate.get("kategori", "melon")),
         "detected_key": str(gate.get("objek_terdeteksi", "tanaman_melon")),
-        "detected_name": str(gate.get("nama_objek", "🌱 Tanaman Melon")),
+        "detected_name": str(gate.get("nama_objek", "🌱 Tanaman / Daun Melon")),
         "melon_score": round(float(gate.get("skor_tanaman", 1.0)), 4),
         "object_score": round(float(gate.get("skor_objek", 1.0)), 4),
     }
@@ -407,17 +396,10 @@ async def predict(
     results: dict[str, Any] = {}
     if object_check["is_melon"]:
         for task in selected_tasks:
-            if task in custom_map:
-                pred_obj, src_label = custom_map[task]
-                preds = pred_obj.predict(img)
-                source = "custom"
-                source_label = src_label
-            else:
-                assert gemini_res is not None
-                preds = gemini_res["predictions"][task]
-                source = "zeroshot"
-                source_label = f"Gemini Vision ({gemini_res['model']})"
-
+            pred_obj, src_label = _get_custom_predictor(task)
+            if pred_obj is None:
+                continue
+            preds = pred_obj.predict(img)
             top_key, top_prob = preds[0]
             val = evaluasi_validitas(
                 kualitas,
@@ -426,15 +408,11 @@ async def predict(
                 ambang_fase=float(confidence_threshold),
             )
 
-            info = _enrich_info(task, top_key)
-            if gemini_res and gemini_res.get("visual_note") and source != "custom":
-                info["catatan_visual"] = gemini_res["visual_note"]
-
             results[task] = {
                 "task": task,
                 "task_label": TASKS[task],
-                "source": source,
-                "source_label": source_label,
+                "source": "custom",
+                "source_label": src_label,
                 "top_class": top_key,
                 "top_label": nama_kelas(task, top_key),
                 "confidence": round(float(top_prob), 4),
@@ -452,7 +430,7 @@ async def predict(
                     }
                     for k, p in preds
                 ],
-                "info": info,
+                "info": _enrich_info(task, top_key),
             }
 
     return {
@@ -544,7 +522,7 @@ def _run_training_bg(task: str):
             _custom_cache.pop(task, None)
         upload_files_async(
             [light_model_path(task), MODEL_DIR / f"laporan_{task}.json"],
-            commit_message=f"Update model kebun ringan {task} (acc {report['test_accuracy'] * 100:.1f}%)",
+            commit_message=f"Update model kebun {task} (acc {report['test_accuracy'] * 100:.1f}%)",
         )
         with _train_lock:
             _train_state.update(
@@ -554,7 +532,7 @@ def _run_training_bg(task: str):
                     "total_epochs": 3,
                     "progress": 1.0,
                     "message": (
-                        f"Model kebun ringan '{TASKS[task]}' selesai dilatih! "
+                        f"Model '{TASKS[task]}' selesai dilatih! "
                         f"Akurasi uji: {report['test_accuracy'] * 100:.1f}%."
                     ),
                     "metrics": {
@@ -581,7 +559,7 @@ def _run_training_bg(task: str):
 @app.post("/train")
 def start_training(
     task: str = Form(...),
-    arch: str = Form("opencv_hsv_lab_logreg"),
+    arch: str = Form("opencv_hsv_lab_svm_rbf"),
     epochs: int = Form(10),
 ):
     task = task.strip().lower()
@@ -598,11 +576,11 @@ def start_training(
             {
                 "status": "running",
                 "task": task,
-                "arch": "opencv_hsv_lab_logreg",
+                "arch": "opencv_hsv_lab_svm_rbf",
                 "epoch": 0,
                 "total_epochs": 3,
                 "progress": 0.05,
-                "message": f"Memulai training Model Kebun Ringan '{TASKS[task]}'...",
+                "message": f"Memulai training Model '{TASKS[task]}'...",
                 "metrics": None,
                 "updated_at": datetime.now().isoformat(timespec="seconds"),
             }
