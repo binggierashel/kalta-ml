@@ -1,19 +1,14 @@
 # -*- coding: utf-8 -*-
 """
-FastAPI Backend ML Mandiri 100% Dataset Sendiri (Tanpa Gemini API, Tanpa PyTorch/CLIP).
+FastAPI Backend ML Mandiri (MobileNetV3-Small ONNX + scikit-learn + Gate Melon vs Bukan Melon).
 Fokus 2 tugas:
   1. 'fase'     -> Fase Pertumbuhan Tanaman Melon (5 tahap) + rekomendasi PPM/EC/pH
   2. 'penyakit' -> Penyakit Daun Tanaman Melon (6 kelas) + penanganan
-
-Arsitektur Super Ringan (< 150 MB RAM — 100% gratis di Render.com Free Tier):
-  - Ekstraksi fitur visual OpenCV (191 fitur HSV/LAB/rasio gejala/grid/tekstur)
-  - Klasifikasi adaptif scikit-learn (RBF-SVM / LogisticRegression)
-  - Awal pakai dataset publik + terus ditambah foto asli kebun dari aplikasi Flutter
-  - Auto-training saat startup jika folder dataset sudah terisi namun model belum ada
-  - Auto-backup opsional ke Hugging Face Dataset Repo (HF_DATASET_REPO + HF_TOKEN)
-
-Jalankan lokal:
-    uvicorn api_server:app --host 0.0.0.0 --port 8000
+Ditambah:
+  - Gate Model 'objek' ('melon' vs 'bukan_melon') agar semangka, mentimun, labu, buah lain,
+    dan benda non-tanaman ditolak otomatis sebelum masuk ke prediksi fase/penyakit.
+  - Tanpa PyTorch & tanpa API AI eksternal (RAM ~220–280 MB, muat di Render Free 512 MB).
+  - Auto-backup opsional ke Hugging Face Dataset Repo (HF_DATASET_REPO + HF_TOKEN).
 """
 from __future__ import annotations
 
@@ -41,8 +36,11 @@ from info_melon import CLASSES, FASE, PENYAKIT, TASKS, nama_kelas
 from light_model import (
     LightMelonPredictor,
     cek_objek_tanaman_opencv,
+    extract_features,
+    is_onnx_backbone_ready,
     light_model_path,
     train_light_task,
+    train_object_gate,
 )
 from validasi_kamera import cek_kualitas_gambar, evaluasi_validitas
 
@@ -59,33 +57,66 @@ FASE_PPM_NUMERIC: dict[str, dict[str, int]] = {
 _hf_restore_info: dict[str, Any] = {"enabled": False, "restored": False}
 
 
+def _expected_feature_dim() -> int:
+    dummy = Image.new("RGB", (64, 64), (40, 150, 50))
+    return int(extract_features(dummy).shape[0])
+
+
 def _auto_train_missing_models() -> None:
-    """Jika dataset sudah terisi (>=2 kelas, >=6 foto) tapi model belum ada/rusak, latih otomatis."""
+    """Jika dataset sudah terisi namun model belum ada / tidak kompatibel, latih otomatis."""
+    exp_dim = _expected_feature_dim()
+
     for task in ALLOWED_TASKS:
+        need_train = True
         if _has_custom_model(task):
             try:
                 pred_obj, _ = _get_custom_predictor(task)
-                if pred_obj is not None:
-                    continue
+                if pred_obj is not None and (
+                    getattr(pred_obj, "feature_dim", None) in (None, exp_dim)
+                ):
+                    need_train = False
             except Exception as exc:
-                print(
-                    f"[startup] Model '{task}' tidak kompatibel dengan versi server ({exc}), melatih ulang...",
-                    flush=True,
-                )
-                light_model_path(task).unlink(missing_ok=True)
-        classes = _count_dataset_task(task)
-        total = sum(c["count"] for c in classes)
-        filled = sum(1 for c in classes if c["count"] > 0)
-        if filled >= 2 and total >= 6:
-            try:
-                rep = train_light_task(task)
-                print(
-                    f"[startup] Auto-train '{task}' selesai "
-                    f"(acc={rep['test_accuracy'] * 100:.1f}%, foto={total}).",
-                    flush=True,
-                )
-            except Exception as exc:
-                print(f"[startup] Auto-train '{task}' dilewati: {exc}", flush=True)
+                print(f"[startup] Model '{task}' tidak kompatibel ({exc}), melatih ulang...", flush=True)
+
+        if need_train:
+            light_model_path(task).unlink(missing_ok=True)
+            classes = _count_dataset_task(task)
+            total = sum(c["count"] for c in classes)
+            filled = sum(1 for c in classes if c["count"] > 0)
+            if filled >= 2 and total >= 6:
+                try:
+                    rep = train_light_task(task)
+                    print(
+                        f"[startup] Auto-train '{task}' selesai "
+                        f"(acc={rep['test_accuracy'] * 100:.1f}%, arch={rep['arch']}).",
+                        flush=True,
+                    )
+                except Exception as exc:
+                    print(f"[startup] Auto-train '{task}' dilewati: {exc}", flush=True)
+
+    # Gate model 'objek' (melon vs bukan_melon)
+    need_gate = True
+    if light_model_path("objek").exists():
+        try:
+            gate_obj, _ = _get_custom_predictor("objek")
+            if gate_obj is not None and (
+                getattr(gate_obj, "feature_dim", None) in (None, exp_dim)
+            ):
+                need_gate = False
+        except Exception as exc:
+            print(f"[startup] Gate 'objek' tidak kompatibel ({exc}), melatih ulang...", flush=True)
+
+    if need_gate:
+        light_model_path("objek").unlink(missing_ok=True)
+        try:
+            rep = train_object_gate()
+            print(
+                f"[startup] Auto-train gate 'objek' selesai "
+                f"(acc={rep['test_accuracy'] * 100:.1f}%, arch={rep['arch']}).",
+                flush=True,
+            )
+        except Exception as exc:
+            print(f"[startup] Auto-train gate 'objek' dilewati: {exc}", flush=True)
 
 
 @asynccontextmanager
@@ -101,9 +132,9 @@ async def _lifespan(_app: FastAPI):
 
 
 app = FastAPI(
-    title="Kalta Farm Melon ML API (Dataset Mandiri)",
-    version="3.0.0",
-    description="API Machine Learning mandiri (OpenCV + scikit-learn) berbasis dataset publik + foto kebun sendiri.",
+    title="Kalta Farm Melon ML API (MobileNetV3 ONNX)",
+    version="4.0.0",
+    description="API ML mandiri MobileNetV3-Small ONNX + scikit-learn + Gate Melon vs Bukan Melon.",
     lifespan=_lifespan,
 )
 
@@ -123,9 +154,9 @@ _custom_cache: dict[str, tuple[str, float, Any]] = {}
 
 _train_lock = threading.Lock()
 _train_state: dict[str, Any] = {
-    "status": "idle",  # idle | running | done | error
+    "status": "idle",
     "task": None,
-    "arch": "opencv_hsv_lab_svm_rbf",
+    "arch": "mobilenetv3_onnx_svm_rbf",
     "epoch": 0,
     "total_epochs": 0,
     "progress": 0.0,
@@ -146,10 +177,10 @@ def _get_custom_predictor(task: str):
         with _model_lock:
             cached = _custom_cache.get(task)
             if cached is not None and cached[0] == "light" and cached[1] == mtime:
-                return cached[2], "Model Kebun Sendiri (OpenCV + sklearn)"
+                return cached[2], "Model Kebun (MobileNetV3 ONNX + SVM)"
             pred = LightMelonPredictor(lp)
             _custom_cache[task] = ("light", mtime, pred)
-            return pred, "Model Kebun Sendiri (OpenCV + sklearn)"
+            return pred, "Model Kebun (MobileNetV3 ONNX + SVM)"
 
     pt = model_path(task)
     if pt.exists():
@@ -257,6 +288,8 @@ def index():
     summary = _build_dataset_summary()
     fase_sum = summary["tasks"]["fase"]
     penyakit_sum = summary["tasks"]["penyakit"]
+    gate_rep = _read_model_report("objek")
+    gate_ready = light_model_path("objek").exists()
 
     def _fmt_model(ts: dict[str, Any]) -> str:
         if ts["custom_model_ready"]:
@@ -265,8 +298,20 @@ def index():
             return f"Aktif ({ts['total_images']} foto{acc_txt})"
         return f"Belum dilatih ({ts['total_images']} foto di dataset)"
 
+    if gate_ready:
+        g_acc = gate_rep.get("test_accuracy") if gate_rep else None
+        gate_label = (
+            f"Aktif — Akurasi {g_acc * 100:.1f}%"
+            if isinstance(g_acc, (int, float))
+            else "Aktif"
+        )
+    else:
+        gate_label = "Fallback OpenCV (belum dilatih)"
+
+    backbone_label = "MobileNetV3-Small ONNX (1088 fitur)" if is_onnx_backbone_ready() else "OpenCV HSV/LAB"
     repo_id, _ = get_hf_sync_config()
-    sync_label = f"Aktif ({repo_id})" if is_hf_sync_enabled() else "Lokal (set HF_DATASET_REPO & HF_TOKEN agar permanen)"
+    sync_label = f"Aktif ({repo_id})" if is_hf_sync_enabled() else "Lokal (HF_DATASET_REPO opsional)"
+
     return f"""<!doctype html>
 <html lang="id">
 <head>
@@ -275,7 +320,7 @@ def index():
   <title>Kalta Farm Melon ML API</title>
   <style>
     body {{ font-family: system-ui, -apple-system, sans-serif; background:#f6f8fa; color:#1b2b28; margin:0; padding:32px 16px; }}
-    .card {{ max-width:640px; margin:0 auto; background:#fff; border:1px solid #e8eef0; border-radius:18px; padding:28px; box-shadow:0 6px 24px rgba(21,42,38,.06); }}
+    .card {{ max-width:660px; margin:0 auto; background:#fff; border:1px solid #e8eef0; border-radius:18px; padding:28px; box-shadow:0 6px 24px rgba(21,42,38,.06); }}
     .pill {{ display:inline-block; background:#eaf5f0; color:#164f43; font-weight:700; font-size:12px; padding:6px 12px; border-radius:99px; }}
     h1 {{ margin:14px 0 6px; font-size:24px; color:#164f43; }}
     p {{ color:#526560; line-height:1.6; }}
@@ -287,16 +332,16 @@ def index():
 </head>
 <body>
   <div class="card">
-    <span class="pill">● ONLINE — KALTA FARM ML (100% DATASET MANDIRI)</span>
+    <span class="pill">● ONLINE — KALTA FARM ML (MOBILENETV3 ONNX)</span>
     <h1>🍈 Kalta Farm Melon ML API</h1>
-    <p>Server Machine Learning mandiri (<b>OpenCV + scikit-learn</b>, tanpa API AI eksternal) untuk aplikasi Flutter <b>Kalta Dose</b>.</p>
+    <p>Server Machine Learning mandiri (<b>MobileNetV3-Small ONNX + SVM</b> + <b>Gate Melon vs Bukan Melon</b>) untuk aplikasi Flutter <b>Kalta Dose</b>.</p>
     <div class="grid">
+      <div class="row"><span>Ekstraktor Fitur</span><b>{backbone_label}</b></div>
+      <div class="row"><span>Gate Melon vs Bukan Melon</span><b>{gate_label}</b></div>
       <div class="row"><span>Model Fase Pertumbuhan</span><b>{_fmt_model(fase_sum)}</b></div>
       <div class="row"><span>Model Penyakit Daun</span><b>{_fmt_model(penyakit_sum)}</b></div>
-      <div class="row"><span>Total Foto Dataset</span><b>{summary['total_images']} foto</b></div>
       <div class="row"><span>Backup Dataset Cloud</span><b>{sync_label}</b></div>
     </div>
-    <p style="font-size:13px;">Upload dataset awal (publik / kebun) lewat tab <b>Dataset Kebun</b> di aplikasi Kalta Dose atau repo HF Dataset, lalu tekan <b>Latih Model Kebun</b>.</p>
     <a class="btn" href="/docs">Buka API Docs (Swagger)</a>
     <a class="btn sec" href="/health">Cek JSON /health</a>
   </div>
@@ -309,9 +354,10 @@ def health():
     repo_id, _ = get_hf_sync_config()
     return {
         "ok": True,
-        "service": "kalta-farm-melon-ml-custom",
-        "version": "3.0.0",
-        "engine": "opencv + scikit-learn (100% custom dataset)",
+        "service": "kalta-farm-melon-ml-onnx",
+        "version": "4.0.0",
+        "backbone": "mobilenetv3_small_onnx" if is_onnx_backbone_ready() else "opencv",
+        "object_gate_ready": light_model_path("objek").exists(),
         "tasks": list(ALLOWED_TASKS),
         "hf_sync": {
             "enabled": is_hf_sync_enabled(),
@@ -366,38 +412,40 @@ async def predict(
             detail="Pilih minimal satu task valid: 'fase' atau 'penyakit'.",
         )
 
-    # Pastikan model untuk task yang dipilih sudah dilatih dari dataset
     missing = [TASKS[t] for t in selected_tasks if not _has_custom_model(t)]
     if missing:
         raise HTTPException(
             status_code=400,
             detail=(
                 f"Model untuk {', '.join(missing)} belum dilatih. "
-                "Tambahkan foto dataset (awal publik / foto kebun sendiri, minimal 2 kelas & 6 foto) "
-                "di tab Dataset Kebun lalu tekan 'Latih Model Kebun'."
+                "Tambahkan foto dataset di tab Dataset Kebun lalu tekan 'Latih Model Kebun'."
             ),
         )
 
     kualitas = cek_kualitas_gambar(img)
-    gate = (
-        cek_objek_tanaman_opencv(img)
-        if validate_object
-        else {
+
+    if validate_object:
+        gate_pred, _ = _get_custom_predictor("objek")
+        if gate_pred is not None and isinstance(gate_pred, LightMelonPredictor):
+            gate = gate_pred.predict_object_gate(img, threshold=0.52)
+        else:
+            gate = cek_objek_tanaman_opencv(img)
+    else:
+        gate = {
             "is_tanaman": True,
             "is_melon": True,
             "kategori": "melon",
             "objek_terdeteksi": "tanaman_melon",
-            "nama_objek": "🌱 Tanaman / Daun Melon",
+            "nama_objek": "🍈 Tanaman / Daun Melon",
             "skor_objek": 1.0,
             "skor_tanaman": 1.0,
         }
-    )
 
     object_check = {
         "is_melon": bool(gate.get("is_tanaman", True)),
         "category": str(gate.get("kategori", "melon")),
         "detected_key": str(gate.get("objek_terdeteksi", "tanaman_melon")),
-        "detected_name": str(gate.get("nama_objek", "🌱 Tanaman / Daun Melon")),
+        "detected_name": str(gate.get("nama_objek", "🍈 Tanaman / Daun Melon")),
         "melon_score": round(float(gate.get("skor_tanaman", 1.0)), 4),
         "object_score": round(float(gate.get("skor_objek", 1.0)), 4),
     }
@@ -529,8 +577,20 @@ def _run_training_bg(task: str):
         report = train_light_task(task=task, on_progress=_cb)
         with _model_lock:
             _custom_cache.pop(task, None)
+
+        files_to_sync = [light_model_path(task), MODEL_DIR / f"laporan_{task}.json"]
+
+        # Ikut perbarui Gate Model 'objek' agar foto kebun baru memperkuat deteksi melon
+        try:
+            train_object_gate()
+            with _model_lock:
+                _custom_cache.pop("objek", None)
+            files_to_sync.extend([light_model_path("objek"), MODEL_DIR / "laporan_objek.json"])
+        except Exception:
+            pass
+
         upload_files_async(
-            [light_model_path(task), MODEL_DIR / f"laporan_{task}.json"],
+            files_to_sync,
             commit_message=f"Update model kebun {task} (acc {report['test_accuracy'] * 100:.1f}%)",
         )
         with _train_lock:
@@ -568,7 +628,7 @@ def _run_training_bg(task: str):
 @app.post("/train")
 def start_training(
     task: str = Form(...),
-    arch: str = Form("opencv_hsv_lab_svm_rbf"),
+    arch: str = Form("mobilenetv3_onnx_svm_rbf"),
     epochs: int = Form(10),
 ):
     task = task.strip().lower()
@@ -585,7 +645,7 @@ def start_training(
             {
                 "status": "running",
                 "task": task,
-                "arch": "opencv_hsv_lab_svm_rbf",
+                "arch": "mobilenetv3_onnx_svm_rbf",
                 "epoch": 0,
                 "total_epochs": 3,
                 "progress": 0.05,

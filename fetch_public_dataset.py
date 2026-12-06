@@ -132,6 +132,27 @@ SOURCES: dict[str, dict[str, dict]] = {
             "inat_taxa": ["Didymella bryoniae", "Stagonosporopsis cucurbitacearum"],
         },
     },
+    "objek": {
+        "bukan_melon": {
+            "commons": [
+                "Citrullus lanatus watermelon fruit",
+                "watermelon striped green fruit",
+                "sliced red watermelon fruit",
+                "Cucumis sativus cucumber fruit",
+                "Cucurbita pumpkin squash fruit",
+                "green apple fruit Malus domestica",
+                "Mangifera indica mango fruit",
+                "Persea americana avocado fruit",
+                "Citrus sinensis orange fruit",
+                "Musa banana fruit bunch",
+                "Solanum lycopersicum tomato fruit",
+                "Durio zibethinus durian fruit",
+                "potted cactus houseplant indoor",
+                "office desk computer laptop room",
+            ],
+            "inat_taxa": [],
+        },
+    },
 }
 
 
@@ -237,11 +258,15 @@ def fetch_class(task: str, label: str, spec: dict, target: int) -> int:
                 seen_urls.add(u)
                 candidate_urls.append(u)
 
+    per_query_lists: list[list[str]] = []
     for q in spec.get("commons", []):
-        for u in _search_commons_urls(q, limit=25):
-            if u not in seen_urls:
-                seen_urls.add(u)
-                candidate_urls.append(u)
+        per_query_lists.append(_search_commons_urls(q, limit=25))
+    max_len = max((len(lst) for lst in per_query_lists), default=0)
+    for i in range(max_len):
+        for lst in per_query_lists:
+            if i < len(lst) and lst[i] not in seen_urls:
+                seen_urls.add(lst[i])
+                candidate_urls.append(lst[i])
 
     saved_hashes: set[str] = set()
     for f in existing:
@@ -280,14 +305,18 @@ def fetch_class(task: str, label: str, spec: dict, target: int) -> int:
 def main() -> None:
     parser = argparse.ArgumentParser(description="Unduh dataset publik sementara (Wikimedia + iNaturalist)")
     parser.add_argument("--per-class", type=int, default=25, help="Target foto per kelas (default 25)")
+    parser.add_argument("--only-task", choices=["fase", "penyakit", "objek"], default=None)
     args = parser.parse_args()
 
     total = 0
     for task, classes in SOURCES.items():
-        print(f"\n=== Mengunduh dataset publik: {task.upper()} (target {args.per_class} foto/kelas) ===", flush=True)
+        if args.only_task and task != args.only_task:
+            continue
+        target = args.per_class * 4 if task == "objek" and args.per_class <= 30 else args.per_class
+        print(f"\n=== Mengunduh dataset publik: {task.upper()} (target {target} foto/kelas) ===", flush=True)
         for label, spec in classes.items():
-            total += fetch_class(task, label, spec, args.per_class)
-    print(f"\nTotal foto publik terkumpul: {total} foto di {DATASET_DIR}")
+            total += fetch_class(task, label, spec, target)
+    print(f"\nTotal foto publik terkumpul: {total} foto di {DATASET_DIR}", flush=True)
 
 
 if __name__ == "__main__":

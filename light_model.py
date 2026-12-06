@@ -1,20 +1,23 @@
 # -*- coding: utf-8 -*-
 """
-Model Kebun Sendiri 100% Mandiri (tanpa PyTorch, tanpa CLIP, tanpa API AI eksternal).
-Menggunakan ekstraksi fitur visual OpenCV (HSV + CIE-LAB + rasio warna gejala daun/buah
-+ grid spasial 3x3 + tekstur tepi Sobel/Laplacian) + classifier scikit-learn adaptif:
-  - Dataset kecil (< 5 foto per kelas minimum) -> LogisticRegression (stabil)
-  - Dataset cukup (>= 5 foto per kelas minimum) -> RBF SVM terkalibrasi (akurasi tinggi)
+Model ML Ringan Berbasis MobileNetV3-Small ONNX (tanpa PyTorch, tanpa API AI eksternal)
++ Classifier scikit-learn (Calibrated RBF-SVM / LogisticRegression).
 
-Kelebihan:
-  - RAM server < 150 MB (lancar di Render.com Free Tier 512 MB).
-  - Training di CPU hanya butuh 1–5 detik.
-  - Siap dipakai dengan dataset publik awal, lalu terus ditambah foto asli kebun sendiri.
+Fitur utama:
+  1. Ekstraktor fitur hibrida (1088 dimensi):
+     - 1024-dim deep semantic embedding dari `models/mobilenetv3_small_feat.onnx` (2,9 MB)
+       via `onnxruntime` (~14 ms/gambar di CPU) untuk mengenali bentuk, jaring kulit melon
+       vs loreng semangka, bunga, bibit, dan pola bercak daun.
+     - 64-dim fitur warna agronomi OpenCV (HSV + rasio hijau/kuning/putih/cokelat/keemasan).
+  2. Gate Model `Melon vs Bukan Melon` (`model_light_objek.joblib`) agar buah mirip melon
+     seperti semangka, mentimun, labu, apel hijau, maupun benda ruangan ditolak otomatis.
+  3. Model Fase Pertumbuhan (`model_light_fase.joblib`) & Penyakit Daun (`model_light_penyakit.joblib`).
 """
 from __future__ import annotations
 
 import json
 import random
+import threading
 from datetime import datetime
 from pathlib import Path
 from typing import Callable, Optional
@@ -32,106 +35,187 @@ from sklearn.svm import SVC
 from config import DATASET_DIR, IMG_EXT, MODEL_DIR, load_image
 from info_melon import CLASSES, TASKS
 
+ONNX_BACKBONE_PATH = MODEL_DIR / "mobilenetv3_small_feat.onnx"
+IMAGENET_MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32).reshape(1, 3, 1, 1)
+IMAGENET_STD = np.array([0.229, 0.224, 0.225], dtype=np.float32).reshape(1, 3, 1, 1)
+
+_ort_lock = threading.Lock()
+_ort_session = None
+_ort_input_name: str | None = None
+_ort_checked = False
+
 
 def light_model_path(task: str) -> Path:
     return MODEL_DIR / f"model_light_{task}.joblib"
 
 
-def extract_features(img: Image.Image) -> np.ndarray:
-    """Ekstrak 191 fitur warna, rasio gejala daun, grid spasial 3x3, & tekstur tepi."""
-    rgb = np.array(img.convert("RGB"))
-    rgb = cv2.resize(rgb, (256, 256), interpolation=cv2.INTER_AREA)
+def _get_onnx_session():
+    global _ort_session, _ort_input_name, _ort_checked
+    if _ort_checked:
+        return _ort_session, _ort_input_name
+    with _ort_lock:
+        if _ort_checked:
+            return _ort_session, _ort_input_name
+        _ort_checked = True
+        if not ONNX_BACKBONE_PATH.exists():
+            return None, None
+        try:
+            import onnxruntime as ort
 
+            opts = ort.SessionOptions()
+            opts.intra_op_num_threads = 2
+            opts.inter_op_num_threads = 1
+            sess = ort.InferenceSession(
+                str(ONNX_BACKBONE_PATH),
+                sess_options=opts,
+                providers=["CPUExecutionProvider"],
+            )
+            _ort_session = sess
+            _ort_input_name = sess.get_inputs()[0].name
+        except Exception as exc:
+            print(f"[light_model] ONNX backbone tidak tersedia ({exc}), fallback ke OpenCV.", flush=True)
+            _ort_session = None
+            _ort_input_name = None
+        return _ort_session, _ort_input_name
+
+
+def is_onnx_backbone_ready() -> bool:
+    sess, _ = _get_onnx_session()
+    return sess is not None
+
+
+def _preprocess_mobilenet(img: Image.Image) -> np.ndarray:
+    """Resize short side 256 -> CenterCrop 224 -> NCHW ImageNet normalized float32."""
+    rgb = img.convert("RGB")
+    w, h = rgb.size
+    if w < h:
+        new_w = 256
+        new_h = max(256, int(round(h * 256.0 / max(1, w))))
+    else:
+        new_h = 256
+        new_w = max(256, int(round(w * 256.0 / max(1, h))))
+    rgb = rgb.resize((new_w, new_h), Image.Resampling.BILINEAR)
+    left = (new_w - 224) // 2
+    top = (new_h - 224) // 2
+    rgb = rgb.crop((left, top, left + 224, top + 224))
+    arr = np.asarray(rgb, dtype=np.float32) / 255.0
+    arr = np.transpose(arr, (2, 0, 1))[None, ...]  # (1, 3, 224, 224)
+    return (arr - IMAGENET_MEAN) / IMAGENET_STD
+
+
+def _extract_color_features_compact(img: Image.Image) -> np.ndarray:
+    """Ekstrak 64 fitur warna agronomi (HSV + rasio warna daun/penyakit/buah)."""
+    rgb = np.array(img.convert("RGB"))
+    rgb = cv2.resize(rgb, (224, 224), interpolation=cv2.INTER_AREA)
     hsv = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)
-    lab = cv2.cvtColor(rgb, cv2.COLOR_RGB2LAB)
-    gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
 
     feats: list[np.ndarray] = []
-
-    # 1. Histogram HSV global (32 H + 16 S + 16 V = 64 fitur)
-    for ch, bins, rng in ((0, 32, [0, 180]), (1, 16, [0, 256]), (2, 16, [0, 256])):
+    for ch, bins, rng in ((0, 24, [0, 180]), (1, 16, [0, 256]), (2, 16, [0, 256])):
         hist = cv2.calcHist([hsv], [ch], None, [bins], rng).flatten()
         hist = hist / (hist.sum() + 1e-6)
         feats.append(hist)
 
-    # 2. Histogram CIE-LAB global (3 x 16 = 48 fitur)
-    for ch in range(3):
-        hist = cv2.calcHist([lab], [ch], None, [16], [0, 256]).flatten()
-        hist = hist / (hist.sum() + 1e-6)
-        feats.append(hist)
-
-    # 3. Rasio warna agronomi melon (6 fitur)
     total_px = float(hsv.shape[0] * hsv.shape[1])
     m_green = cv2.inRange(hsv, np.array([32, 35, 35]), np.array([92, 255, 255]))
     m_yellow = cv2.inRange(hsv, np.array([15, 45, 70]), np.array([34, 255, 255]))
     m_white = cv2.inRange(hsv, np.array([0, 0, 185]), np.array([180, 48, 255]))
     m_brown = cv2.inRange(hsv, np.array([5, 40, 25]), np.array([22, 220, 145]))
-    m_dark = cv2.inRange(hsv, np.array([0, 0, 0]), np.array([180, 255, 45]))
+    m_red1 = cv2.inRange(hsv, np.array([0, 90, 70]), np.array([10, 255, 255]))
+    m_red2 = cv2.inRange(hsv, np.array([168, 90, 70]), np.array([180, 255, 255]))
+    m_red = cv2.bitwise_or(m_red1, m_red2)  # bantu deteksi semangka belah / tomat / apel merah
+    m_dark_green = cv2.inRange(hsv, np.array([38, 60, 20]), np.array([85, 255, 110]))
     m_gold = cv2.inRange(hsv, np.array([10, 80, 110]), np.array([28, 255, 255]))
+    m_dark = cv2.inRange(hsv, np.array([0, 0, 0]), np.array([180, 255, 45]))
+
     ratios = np.array(
         [
             (m_green > 0).sum() / total_px,
             (m_yellow > 0).sum() / total_px,
             (m_white > 0).sum() / total_px,
             (m_brown > 0).sum() / total_px,
-            (m_dark > 0).sum() / total_px,
+            (m_red > 0).sum() / total_px,
+            (m_dark_green > 0).sum() / total_px,
             (m_gold > 0).sum() / total_px,
+            (m_dark > 0).sum() / total_px,
         ],
         dtype=np.float32,
     )
     feats.append(ratios)
+    return np.concatenate(feats).astype(np.float32)  # 24+16+16+8 = 64 fitur
 
-    # 4. Grid spasial 3x3 HSV mean + std (54 fitur)
+
+def _extract_opencv_only(img: Image.Image) -> np.ndarray:
+    """Fallback 191 fitur OpenCV jika file ONNX tidak ditemukan."""
+    rgb = np.array(img.convert("RGB"))
+    rgb = cv2.resize(rgb, (256, 256), interpolation=cv2.INTER_AREA)
+    hsv = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)
+    lab = cv2.cvtColor(rgb, cv2.COLOR_RGB2LAB)
+    gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+
+    feats: list[np.ndarray] = []
+    for ch, bins, rng in ((0, 32, [0, 180]), (1, 16, [0, 256]), (2, 16, [0, 256])):
+        hist = cv2.calcHist([hsv], [ch], None, [bins], rng).flatten()
+        feats.append(hist / (hist.sum() + 1e-6))
+    for ch in range(3):
+        hist = cv2.calcHist([lab], [ch], None, [16], [0, 256]).flatten()
+        feats.append(hist / (hist.sum() + 1e-6))
+
     step = 256 // 3
     grid_vals: list[float] = []
     for r in range(3):
         for c in range(3):
             patch = hsv[r * step : (r + 1) * step, c * step : (c + 1) * step]
-            mean = patch.mean(axis=(0, 1)) / 255.0
-            std = patch.std(axis=(0, 1)) / 255.0
-            grid_vals.extend(mean.tolist())
-            grid_vals.extend(std.tolist())
+            grid_vals.extend((patch.mean(axis=(0, 1)) / 255.0).tolist())
+            grid_vals.extend((patch.std(axis=(0, 1)) / 255.0).tolist())
     feats.append(np.array(grid_vals, dtype=np.float32))
 
-    # 5. Tekstur & tepi Sobel + Laplacian + kontras (19 fitur)
     gx = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)
     gy = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)
     mag = np.sqrt(gx * gx + gy * gy)
-    mag_norm = np.clip(mag / (mag.max() + 1e-6), 0.0, 1.0)
-    edge_hist, _ = np.histogram(mag_norm, bins=16, range=(0.0, 1.0))
-    edge_hist = edge_hist.astype(np.float32) / (edge_hist.sum() + 1e-6)
-    lap_var = float(cv2.Laplacian(gray, cv2.CV_64F).var()) / 1000.0
-    tex_stats = np.array(
-        [
-            min(lap_var, 10.0),
-            float(gray.mean()) / 255.0,
-            float(gray.std()) / 255.0,
-        ],
-        dtype=np.float32,
+    edge_hist, _ = np.histogram(np.clip(mag / (mag.max() + 1e-6), 0.0, 1.0), bins=16, range=(0.0, 1.0))
+    feats.append(edge_hist.astype(np.float32) / (edge_hist.sum() + 1e-6))
+    feats.append(
+        np.array(
+            [
+                min(float(cv2.Laplacian(gray, cv2.CV_64F).var()) / 1000.0, 10.0),
+                float(gray.mean()) / 255.0,
+                float(gray.std()) / 255.0,
+            ],
+            dtype=np.float32,
+        )
     )
-    feats.append(edge_hist)
-    feats.append(tex_stats)
-
     return np.concatenate(feats).astype(np.float32)
 
 
+def extract_features(img: Image.Image) -> np.ndarray:
+    """
+    Ekstrak fitur visual hibrida:
+      - Jika MobileNetV3-Small ONNX tersedia -> 1024-dim deep embedding (L2-norm) + 64-dim warna = 1088 fitur.
+      - Jika tidak tersedia -> fallback OpenCV.
+    """
+    sess, inp_name = _get_onnx_session()
+    if sess is not None and inp_name is not None:
+        x = _preprocess_mobilenet(img)
+        emb = sess.run(None, {inp_name: x})[0].reshape(-1).astype(np.float32)
+        norm = float(np.linalg.norm(emb)) + 1e-6
+        emb = emb / norm
+        color = _extract_color_features_compact(img)
+        return np.concatenate([emb, color]).astype(np.float32)
+    return _extract_opencv_only(img)
+
+
 def cek_objek_tanaman_opencv(img: Image.Image) -> dict:
-    """
-    Validasi ringan berbasis OpenCV (tanpa CLIP/Gemini):
-    Mengecek proporsi warna organik tanaman/daun/bunga/buah melon di ruang HSV.
-    """
+    """Validasi warna organik dasar OpenCV (fallback jika Gate Model belum dilatih)."""
     rgb = np.array(img.convert("RGB"))
     rgb = cv2.resize(rgb, (256, 256), interpolation=cv2.INTER_AREA)
     hsv = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)
     total = float(hsv.shape[0] * hsv.shape[1])
 
-    # Hijau daun/batang + kuning bunga/klorosis + krem/keemasan kulit melon
     mask_hijau = cv2.inRange(hsv, np.array([25, 25, 25]), np.array([98, 255, 255]))
     mask_kuning_buah = cv2.inRange(hsv, np.array([12, 35, 60]), np.array([34, 255, 255]))
     mask_organik = cv2.bitwise_or(mask_hijau, mask_kuning_buah)
 
     rasio_organik = float((mask_organik > 0).sum() / total)
-    # Ambang sangat longgar (5%) agar foto bibit kecil di rockwool/tray tetap lolos
     is_plant = rasio_organik >= 0.05
     skor = min(0.99, max(0.05, rasio_organik * 2.2)) if is_plant else rasio_organik
 
@@ -140,7 +224,7 @@ def cek_objek_tanaman_opencv(img: Image.Image) -> dict:
         "is_melon": is_plant,
         "kategori": "melon" if is_plant else "bukan_tanaman",
         "objek_terdeteksi": "tanaman_melon" if is_plant else "bukan_tanaman",
-        "nama_objek": "🌱 Tanaman / Daun Melon" if is_plant else "❌ Bukan Tanaman / Kurang Warna Daun",
+        "nama_objek": "🌱 Tanaman / Daun Melon" if is_plant else "❌ Bukan Tanaman / Bukan Melon",
         "skor_objek": round(skor, 4),
         "skor_tanaman": round(skor, 4),
     }
@@ -176,6 +260,32 @@ def _collect_samples(task: str) -> tuple[list[str], list[tuple[Path, int]], dict
     return present_classes, samples, counts
 
 
+def _collect_object_gate_samples() -> tuple[list[str], list[tuple[Path, int]], dict[str, int]]:
+    """
+    Kumpulkan dataset Gate 'melon' vs 'bukan_melon':
+      - 'melon'       : semua foto dari dataset/fase/*, dataset/penyakit/*, dan dataset/objek/melon/*
+      - 'bukan_melon' : semua foto dari dataset/objek/bukan_melon/* (semangka, timun, labu, buah lain, ruangan)
+    """
+    melon_files: list[Path] = []
+    for sub in (DATASET_DIR / "fase", DATASET_DIR / "penyakit", DATASET_DIR / "objek" / "melon"):
+        if sub.exists():
+            melon_files.extend(
+                sorted(f for f in sub.rglob("*") if f.is_file() and f.suffix.lower() in IMG_EXT)
+            )
+
+    neg_dir = DATASET_DIR / "objek" / "bukan_melon"
+    neg_files = (
+        sorted(f for f in neg_dir.rglob("*") if f.is_file() and f.suffix.lower() in IMG_EXT)
+        if neg_dir.exists()
+        else []
+    )
+
+    counts = {"melon": len(melon_files), "bukan_melon": len(neg_files)}
+    classes = ["melon", "bukan_melon"]
+    samples: list[tuple[Path, int]] = [(f, 0) for f in melon_files] + [(f, 1) for f in neg_files]
+    return classes, samples, counts
+
+
 def _stratified_split(
     samples: list[tuple[Path, int]],
     seed: int = 42,
@@ -202,38 +312,28 @@ def _stratified_split(
     return train_s, test_s
 
 
-def train_light_task(
+def _fit_and_save(
     task: str,
+    classes: list[str],
+    samples: list[tuple[Path, int]],
+    counts: dict[str, int],
     on_progress: Optional[Callable[[int, int, str, float], None]] = None,
 ) -> dict:
-    """Latih Model Kebun Sendiri murni dari folder dataset/<task>/<kelas>/."""
-    classes, samples, counts = _collect_samples(task)
-    if len(classes) < 2:
-        raise ValueError(
-            f"Minimal 2 kelas harus memiliki foto di dataset/{task}/. "
-            f"Saat ini hanya {len(classes)} kelas yang terisi."
-        )
-    if len(samples) < 6:
-        raise ValueError(
-            f"Total foto untuk '{TASKS[task]}' baru {len(samples)}. "
-            "Tambahkan minimal 6 foto (disarankan minimal 20–50 foto per kelas)."
-        )
-
     train_s, test_s = _stratified_split(samples)
+    backbone_tag = "mobilenetv3_onnx" if is_onnx_backbone_ready() else "opencv_hsv_lab"
 
     if on_progress:
-        on_progress(1, 3, f"Mengekstrak 191 fitur visual dari {len(samples)} foto...", 0.20)
+        on_progress(1, 3, f"Mengekstrak fitur {backbone_tag} dari {len(samples)} foto...", 0.20)
 
     X_train, y_train = [], []
     for idx, (path, label) in enumerate(train_s):
         img = load_image(path)
         X_train.append(extract_features(img))
         y_train.append(label)
-        # Augmentasi cermin horizontal agar tahan variasi sudut kamera
         X_train.append(extract_features(img.transpose(Image.Transpose.FLIP_LEFT_RIGHT)))
         y_train.append(label)
         if on_progress and (idx + 1) % max(1, len(train_s) // 4) == 0:
-            frac = 0.20 + 0.40 * ((idx + 1) / len(train_s))
+            frac = 0.20 + 0.45 * ((idx + 1) / len(train_s))
             on_progress(1, 3, f"Memproses foto latih ({idx + 1}/{len(train_s)})...", frac)
 
     X_test, y_test = [], []
@@ -241,10 +341,9 @@ def train_light_task(
         X_test.append(extract_features(load_image(path)))
         y_test.append(label)
 
-    # Pilih classifier adaptif sesuai jumlah foto per kelas di train set
     min_per_class = min(y_train.count(c) for c in set(y_train))
     if min_per_class >= 10:
-        arch_name = "opencv_hsv_lab_svm_rbf"
+        arch_name = f"{backbone_tag}_svm_rbf"
         estimator = CalibratedClassifierCV(
             SVC(
                 kernel="rbf",
@@ -257,7 +356,7 @@ def train_light_task(
             ensemble=False,
         )
     else:
-        arch_name = "opencv_hsv_lab_logreg"
+        arch_name = f"{backbone_tag}_logreg"
         estimator = LogisticRegression(
             max_iter=1000,
             C=1.0,
@@ -266,7 +365,7 @@ def train_light_task(
         )
 
     if on_progress:
-        on_progress(2, 3, f"Melatih model ({arch_name})...", 0.72)
+        on_progress(2, 3, f"Melatih model ({arch_name})...", 0.75)
 
     clf = Pipeline(
         [
@@ -305,6 +404,7 @@ def train_light_task(
     report = {
         "task": task,
         "arch": arch_name,
+        "feature_dim": int(len(X_train[0])),
         "classes": classes,
         "tanggal_training": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "test_accuracy": round(test_acc, 4),
@@ -317,6 +417,7 @@ def train_light_task(
     payload = {
         "task": task,
         "arch": arch_name,
+        "feature_dim": int(len(X_train[0])),
         "classes": classes,
         "pipeline": clf,
         "metrics": report,
@@ -337,19 +438,56 @@ def train_light_task(
     return report
 
 
+def train_light_task(
+    task: str,
+    on_progress: Optional[Callable[[int, int, str, float], None]] = None,
+) -> dict:
+    """Latih Model Fase atau Penyakit dari dataset/<task>/<kelas>/."""
+    classes, samples, counts = _collect_samples(task)
+    if len(classes) < 2:
+        raise ValueError(
+            f"Minimal 2 kelas harus memiliki foto di dataset/{task}/. "
+            f"Saat ini hanya {len(classes)} kelas yang terisi."
+        )
+    if len(samples) < 6:
+        raise ValueError(
+            f"Total foto untuk '{TASKS[task]}' baru {len(samples)}. "
+            "Tambahkan minimal 6 foto (disarankan minimal 20–50 foto per kelas)."
+        )
+    return _fit_and_save(task, classes, samples, counts, on_progress=on_progress)
+
+
+def train_object_gate(
+    on_progress: Optional[Callable[[int, int, str, float], None]] = None,
+) -> dict:
+    """Latih Gate Model 'melon' vs 'bukan_melon' untuk menolak buah mirip seperti semangka."""
+    classes, samples, counts = _collect_object_gate_samples()
+    if counts["melon"] < 6 or counts["bukan_melon"] < 6:
+        raise ValueError(
+            f"Dataset gate belum cukup (melon={counts['melon']}, bukan_melon={counts['bukan_melon']}). "
+            "Butuh minimal 6 foto per kelas."
+        )
+    return _fit_and_save("objek", classes, samples, counts, on_progress=on_progress)
+
+
 class LightMelonPredictor:
-    """Memuat model kebun ringan (.joblib) dan memprediksi satu gambar."""
+    """Memuat model (.joblib) dan memprediksi satu gambar dengan fitur MobileNetV3 ONNX + warna."""
 
     def __init__(self, path: Path | str):
         data = joblib.load(path)
         self.task: str = data["task"]
-        self.arch: str = data.get("arch", "opencv_hsv_lab_svm_rbf")
+        self.arch: str = data.get("arch", "mobilenetv3_onnx_svm_rbf")
+        self.feature_dim: int | None = data.get("feature_dim")
         self.classes: list[str] = data["classes"]
         self.pipeline: Pipeline = data["pipeline"]
         self.metrics: dict = data.get("metrics", {})
 
     def predict(self, img: Image.Image, tta: bool = True) -> list[tuple[str, float]]:
         f1 = extract_features(img)
+        if self.feature_dim is not None and f1.shape[0] != self.feature_dim:
+            raise ValueError(
+                f"Dimensi fitur berubah ({f1.shape[0]} != {self.feature_dim}); model perlu dilatih ulang."
+            )
         if tta:
             f2 = extract_features(img.transpose(Image.Transpose.FLIP_LEFT_RIGHT))
             probs = self.pipeline.predict_proba(np.stack([f1, f2])).mean(axis=0)
@@ -360,3 +498,22 @@ class LightMelonPredictor:
             key=lambda t: t[1],
             reverse=True,
         )
+
+    def predict_object_gate(self, img: Image.Image, threshold: float = 0.52) -> dict:
+        preds = dict(self.predict(img, tta=True))
+        melon_prob = float(preds.get("melon", 0.0))
+        not_melon_prob = float(preds.get("bukan_melon", 1.0 - melon_prob))
+        is_melon = melon_prob >= threshold
+        return {
+            "is_tanaman": is_melon,
+            "is_melon": is_melon,
+            "kategori": "melon" if is_melon else "buah_lain",
+            "objek_terdeteksi": "tanaman_melon" if is_melon else "bukan_melon",
+            "nama_objek": (
+                "🍈 Tanaman / Buah Melon"
+                if is_melon
+                else "❌ Bukan Melon (Buah / Objek Lain)"
+            ),
+            "skor_objek": round(melon_prob if is_melon else not_melon_prob, 4),
+            "skor_tanaman": round(melon_prob, 4),
+        }

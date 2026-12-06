@@ -30,7 +30,7 @@ from pathlib import Path
 from config import DATASET_DIR, IMG_EXT, MODEL_DIR, load_image
 from hf_sync import get_hf_sync_config
 from info_melon import CLASSES, TASKS
-from light_model import light_model_path, train_light_task
+from light_model import light_model_path, train_light_task, train_object_gate
 
 
 def init_folders() -> None:
@@ -76,14 +76,27 @@ def train_all() -> None:
         try:
             rep = train_light_task(
                 task,
-                on_progress=lambda s, t, m, _f: print(f"  [{task} {s}/{t}] {m}"),
+                on_progress=lambda s, t, m, _f: print(f"  [{task} {s}/{t}] {m}", flush=True),
             )
             print(
                 f"[OK] Model '{TASKS[task]}' tersimpan di {light_model_path(task)} "
-                f"(akurasi uji: {rep['test_accuracy'] * 100:.1f}%, arch: {rep['arch']})\n"
+                f"(akurasi uji: {rep['test_accuracy'] * 100:.1f}%, arch: {rep['arch']})\n",
+                flush=True,
             )
         except Exception as exc:
-            print(f"[SKIP] {TASKS[task]}: {exc}\n")
+            print(f"[SKIP] {TASKS[task]}: {exc}\n", flush=True)
+
+    try:
+        rep = train_object_gate(
+            on_progress=lambda s, t, m, _f: print(f"  [objek {s}/{t}] {m}", flush=True),
+        )
+        print(
+            f"[OK] Gate 'Melon vs Bukan Melon' tersimpan di {light_model_path('objek')} "
+            f"(akurasi uji: {rep['test_accuracy'] * 100:.1f}%, arch: {rep['arch']})\n",
+            flush=True,
+        )
+    except Exception as exc:
+        print(f"[SKIP] Gate 'objek': {exc}\n", flush=True)
 
 
 def push_to_hf() -> None:
